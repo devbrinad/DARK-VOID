@@ -1,6 +1,7 @@
 import makeWASocket, {
     DisconnectReason,
-    useMultiFileAuthState
+    useMultiFileAuthState,
+    fetchLatestWaWebVersion
 } from "@whiskeysockets/baileys";
 
 import qrcode from "qrcode-terminal";
@@ -26,23 +27,27 @@ export default class WhatsAppEngine extends BaseEngine {
         this.socket = null;
         this.reconnectTimer = null;
         this.reconnectDelay = 5000;
+
         this.stopping = false;
         this.connecting = false;
 
+        this.engineManager = null;
         this.onStatusChange = onStatusChange;
 
         this.logger = pino({
-            level: "silent"
+            level: "info"
         });
     }
 
+    // UPDATE ENGINE STATUS
     updateStatus(status, error = null) {
         this.status = status;
         this.error = error;
 
-        this.onStatusChange(status, error?.message || null);
+        this.onStatusChange(status, error);
     }
 
+    // START ENGINE
     async start() {
         if (
             this.status === STATUS.STARTING ||
@@ -58,6 +63,7 @@ export default class WhatsAppEngine extends BaseEngine {
         await this.connect();
     }
 
+    // CONNECT TO WHATSAPP
     async connect() {
         if (this.connecting || this.stopping) {
             return;
@@ -66,6 +72,18 @@ export default class WhatsAppEngine extends BaseEngine {
         this.connecting = true;
 
         try {
+            console.log(
+                "WHATSAPP: FETCHING LATEST WEB VERSION..."
+            );
+
+            const latestVersion =
+                await fetchLatestWaWebVersion();
+
+            console.log(
+                "WHATSAPP WEB VERSION:",
+                latestVersion.version.join(".")
+            );
+
             const { state, saveCreds } =
                 await useMultiFileAuthState(AUTH_FOLDER);
 
@@ -75,9 +93,13 @@ export default class WhatsAppEngine extends BaseEngine {
             }
 
             const socket = makeWASocket({
+                version: latestVersion.version,
                 auth: state,
                 logger: this.logger,
-                markOnlineOnConnect: false
+                markOnlineOnConnect: false,
+	        connectTimeoutMs: 60000,
+		defaultQueryTimeoutMs: 60000,
+		keepAliveIntervalMs: 25000
             });
 
             this.socket = socket;
@@ -86,12 +108,15 @@ export default class WhatsAppEngine extends BaseEngine {
 
             socket.ev.on(
                 "connection.update",
-                update => this.handleConnectionUpdate(
-                    update,
-                    socket
-                )
+                update => {
+                    this.handleConnectionUpdate(
+                        update,
+                        socket
+                    );
+                }
             );
 
+            // INCOMING MESSAGE HANDLER
             socket.ev.on(
                 "messages.upsert",
                 ({ messages, type }) => {
@@ -114,7 +139,10 @@ export default class WhatsAppEngine extends BaseEngine {
                                 message
                             );
                         } catch (error) {
-                            this.logger.error(error);
+                            console.error(
+                                "Message event error:",
+                                error
+                            );
                         }
                     }
                 }
@@ -132,8 +160,8 @@ export default class WhatsAppEngine extends BaseEngine {
                 );
 
                 console.error(
-                    "WhatsApp initialization failed:",
-                    error.message
+                    "WHATSAPP INITIALIZATION ERROR:",
+                    error
                 );
             }
 
@@ -141,37 +169,91 @@ export default class WhatsAppEngine extends BaseEngine {
         }
     }
 
+    // HANDLE CONNECTION EVENTS
     async handleConnectionUpdate(update, socket) {
-        const { connection, lastDisconnect, qr } = update;
+        const {
+            connection,
+            lastDisconnect,
+            qr
+        } = update;
 
-        if (socket !== this.socket || this.stopping) {
+        if (
+            socket !== this.socket ||
+            this.stopping
+        ) {
             return;
         }
 
+        // QR CODE
         if (qr) {
-            console.log("\n📱 SCAN THIS QR CODE WITH WHATSAPP\n");
+            console.log(
+                "\n================================"
+            );
+
+            console.log(
+                " SCAN WITH YOUR WHATSAPP PHONE"
+            );
+
+            console.log(
+                "================================\n"
+            );
 
             qrcode.generate(qr, {
                 small: true
             });
         }
 
+        // CONNECTING
         if (connection === "connecting") {
+            console.log(
+                "WHATSAPP: CONNECTING..."
+            );
+
             this.updateStatus(STATUS.STARTING);
         }
 
+        // CONNECTED
         if (connection === "open") {
             this.updateStatus(STATUS.ONLINE);
 
-            console.log("\n🟢 WHATSAPP CONNECTED!");
-            console.log("🌑 DARK VOID WhatsApp Engine ONLINE\n");
+            console.log(
+                "\nWHATSAPP CONNECTED SUCCESSFULLY!"
+            );
+
+            console.log(
+                "DARK VOID WHATSAPP ENGINE ONLINE\n"
+            );
         }
 
+        // DISCONNECTED
         if (connection === "close") {
             const error = lastDisconnect?.error;
 
             const statusCode =
                 error?.output?.statusCode;
+
+            console.error(
+                "\n========== WHATSAPP DISCONNECT =========="
+            );
+
+            console.error(
+                "Error:",
+                error?.message || "Unknown"
+            );
+
+            console.error(
+                "Status code:",
+                statusCode ?? "Unavailable"
+            );
+
+            console.error(
+                "Disconnect reason:",
+                DisconnectReason[statusCode] || "Unknown"
+            );
+
+            console.error(
+                "=========================================\n"
+            );
 
             this.socket = null;
 
@@ -180,13 +262,11 @@ export default class WhatsAppEngine extends BaseEngine {
                 error || null
             );
 
-            console.log("\n🔴 WHATSAPP CONNECTION CLOSED");
-
             if (
                 statusCode === DisconnectReason.loggedOut
             ) {
-                console.log(
-                    "⚠️ WhatsApp logged out. Manual re-authentication required."
+                console.error(
+                    "WhatsApp logged out. Manual re-authentication required."
                 );
 
                 return;
@@ -198,42 +278,50 @@ export default class WhatsAppEngine extends BaseEngine {
         }
     }
 
+    // AUTOMATIC RECONNECTION
     scheduleReconnect() {
-        if (this.reconnectTimer || this.stopping) {
+        if (
+            this.reconnectTimer ||
+            this.stopping
+        ) {
             return;
         }
 
         console.log(
-            `🔄 Reconnecting WhatsApp in ${this.reconnectDelay / 1000} seconds...`
+            `Reconnecting WhatsApp in ${this.reconnectDelay / 1000} seconds...`
         );
 
-        this.reconnectTimer = setTimeout(async () => {
-            this.reconnectTimer = null;
+        this.reconnectTimer = setTimeout(
+            async () => {
+                this.reconnectTimer = null;
 
-            if (this.stopping) return;
+                if (this.stopping) return;
 
-            this.updateStatus(STATUS.STARTING);
+                this.updateStatus(STATUS.STARTING);
 
-            try {
-                await this.connect();
-            } catch (error) {
-                console.error(
-                    "WhatsApp reconnect failed:",
-                    error.message
-                );
+                try {
+                    await this.connect();
+                } catch (error) {
+                    console.error(
+                        "RECONNECTION ERROR:",
+                        error.message
+                    );
 
-                this.scheduleReconnect();
-            }
-        }, this.reconnectDelay);
+                    this.scheduleReconnect();
+                }
+            },
+            this.reconnectDelay
+        );
     }
 
+    // SEND TEXT MESSAGE
     async sendText(jid, text) {
         if (
             !this.socket ||
             this.status !== STATUS.ONLINE
         ) {
             throw new Error(
-                "WhatsApp is not connected"
+                "WhatsApp is not connected."
             );
         }
 
@@ -242,7 +330,7 @@ export default class WhatsAppEngine extends BaseEngine {
             !jid.trim()
         ) {
             throw new TypeError(
-                "A valid WhatsApp JID is required"
+                "A valid WhatsApp JID is required."
             );
         }
 
@@ -251,7 +339,7 @@ export default class WhatsAppEngine extends BaseEngine {
             !text.trim()
         ) {
             throw new TypeError(
-                "Message text cannot be empty"
+                "Message text cannot be empty."
             );
         }
 
@@ -261,10 +349,12 @@ export default class WhatsAppEngine extends BaseEngine {
         );
     }
 
+    // GET SOCKET
     getSocket() {
         return this.socket;
     }
 
+    // STOP ENGINE
     async stop() {
         this.stopping = true;
 
@@ -278,12 +368,16 @@ export default class WhatsAppEngine extends BaseEngine {
 
         if (socket) {
             socket.end(
-                new Error("DARK VOID WhatsApp Engine stopped")
+                new Error(
+                    "DARK VOID WhatsApp Engine stopped"
+                )
             );
         }
 
         this.updateStatus(STATUS.OFFLINE);
 
-        console.log("⚫ WhatsApp Engine stopped.");
+        console.log(
+            "WhatsApp Engine stopped."
+        );
     }
 }
